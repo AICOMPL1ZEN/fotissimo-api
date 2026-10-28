@@ -2,7 +2,7 @@ import crypto from 'node:crypto';
 import { q } from './db.js';
 import { sendConfirmMail, sendLoginMail } from './mail.js';
 
-const APP_URL = process.env.APP_URL;
+const APP_URL = process.env.APP_URL.replace(/\/$/, '');
 const PEPPER = process.env.TOKEN_PEPPER;
 const CONFIRM_MIN = 30;
 const LOGIN_MIN = 15;
@@ -20,7 +20,8 @@ const COOKIE_OPTS = {
 };
 
 const NEUTRAL = { ok: true, message: 'Falls die Adresse gültig ist, haben wir dir eine E-Mail geschickt.' };
-const EMAIL_RE = /^[^\s@]{1,64}@[^\s@]{1,253}\.[^\s@]{2,}\$/;
+const INVALID = { ok: false, error: 'Der Code ist ungültig oder abgelaufen. Bitte fordere einen neuen an.' };
+const EMAIL_RE = /^[^\s@]{1,64}@[^\s@]{1,253}\.[^\s@]{2,}$/;
 
 const hash = (v) => crypto.createHmac('sha256', PEPPER).update(v).digest('hex');
 const newToken = () => crypto.randomBytes(32).toString('base64url');
@@ -32,7 +33,7 @@ const safeEqual = (a, b) =>
 async function recentlySent(userId, purpose) {
   const { rows } = await q(
     `SELECT 1 FROM email_tokens
-     WHERE user_id = \$1 AND purpose = \$2 AND created_at > now() - make_interval(secs => \$3) LIMIT 1`,
+     WHERE user_id = $1 AND purpose = $2 AND created_at > now() - make_interval(secs => $3) LIMIT 1`,
     [userId, purpose, RESEND_SEC],
   );
   return rows.length > 0;
@@ -44,7 +45,7 @@ async function issueToken(userId, purpose, minutes, withCode) {
   await q(`UPDATE email_tokens SET used_at = now() WHERE user_id = $1 AND purpose = $2 AND used_at IS NULL`, [userId, purpose]);
   await q(
     `INSERT INTO email_tokens (user_id, purpose, token_hash, code_hash, expires_at)
-     VALUES (\$1, \$2, \$3, \$4, now() + make_interval(mins => \$5))`,
+     VALUES ($1, $2, $3, $4, now() + make_interval(mins => $5))`,
     [userId, purpose, hash(token), code ? hash(`${userId}:${code}`) : null, minutes],
   );
   return { token, code };
@@ -56,7 +57,9 @@ async function sendLogin(userId, email, log) {
   sendLoginMail(email, `${APP_URL}/#login=${token}`, code).catch((e) => log.error(e, 'Login-Mail fehlgeschlagen'));
 }
 
-async function createSession(reply, userId) {
+async function createSession(request, reply, userId) {
+  const oldSid = request.cookies[COOKIE];
+  if (oldSid) await q(`DELETE FROM sessions WHERE id_hash = $1`, [hash(oldSid)]);
   const sid = newToken();
   await q(
     `INSERT INTO sessions (id_hash, user_id, expires_at) VALUES ($1, $2, now() + make_interval(hours => $3))`,
@@ -72,8 +75,8 @@ export async function currentUser(request) {
   const { rows } = await q(
     `UPDATE sessions s SET last_seen_at = now()
      FROM users u
-     WHERE s.id_hash = \$1 AND u.id = s.user_id AND u.status = 'active'
-       AND s.expires_at > now() AND s.last_seen_at > now() - make_interval(mins => \$2)
+     WHERE s.id_hash = $1 AND u.id = s.user_id AND u.status = 'active'
+       AND s.expires_at > now() AND s.last_seen_at > now() - make_interval(mins => $2)
      RETURNING u.id, u.email, u.role, u.plan`,
     [hash(sid), IDLE_MIN],
   );
@@ -121,7 +124,7 @@ export default async function authRoutes(app) {
     const token = String(req.body?.token || '');
     const { rows } = await q(
       `UPDATE email_tokens SET used_at = now()
-       WHERE token_hash = \$1 AND purpose = 'confirm' AND used_at IS NULL AND expires_at > now()
+       WHERE token_hash = $1 AND purpose = 'confirm' AND used_at IS NULL AND expires_at > now()
        RETURNING user_id`,
       [hash(token)],
     );
@@ -141,3 +144,62 @@ export default async function authRoutes(app) {
 
   app.post('/auth/login/verify', limited, async (req, reply) => {
     const { token, email, code } = req.body || {};
+    let userId = null;
+
+    if (token) {
+      const { rows } = await q(
+        `UPDATE email_tokens t SET used_at = now()
+         FROM users u
+         WHERE t.token_hash = $1 AND t.purpose = 'login' AND t.used_at IS NULL AND t.expires_at > now()
+           AND u.id = t.user_id AND u.status = 'active'
+         RETURNING t.user_id`,
+        [hash(String(token))],
+      );
+      userId = rows[0]?.user_id ?? null;
+    } else if (email && code) {
+      const { rows } = await q(
+        `SELECT t.id, t.user_id, t.code_hash, t.attempts
+         FROM email_tokens t JOIN users u ON u.id = t.user_id
+         WHERE u.email = $1 AND u.status = 'active' AND t.purpose = 'login'
+           AND t.used_at IS NULL AND t.expires_at > now()
+         ORDER BY t.created_at DESC LIMIT 1`,
+        [normEmail(email)],
+      );
+      const t = rows[0];
+      if (!t || t.attempts >= MAX_ATTEMPTS) return reply.code(400).send(INVALID);
+
+      if (!safeEqual(hash(`${t.user_id}:${String(code).trim()}`), t.code_hash)) {
+        await q(
+          `UPDATE email_tokens
+           SET attempts = attempts + 1,
+               used_at = CASE WHEN attempts + 1 >= $2 THEN now() ELSE used_at END
+           WHERE id = $1`,
+          [t.id, MAX_ATTEMPTS],
+        );
+        return reply.code(400).send(INVALID);
+      }
+      const used = await q(
+        `UPDATE email_tokens SET used_at = now() WHERE id = $1 AND used_at IS NULL RETURNING user_id`,
+        [t.id],
+      );
+      userId = used.rows[0]?.user_id ?? null;
+    }
+
+    if (!userId) return reply.code(400).send(INVALID);
+    await createSession(req, reply, userId);
+    return { ok: true };
+  });
+
+  app.post('/auth/logout', async (req, reply) => {
+    const sid = req.cookies[COOKIE];
+    if (sid) await q(`DELETE FROM sessions WHERE id_hash = $1`, [hash(sid)]);
+    reply.clearCookie(COOKIE, COOKIE_OPTS);
+    return { ok: true };
+  });
+
+  app.get('/auth/me', async (req, reply) => {
+    const user = await currentUser(req);
+    if (!user) return reply.code(401).send({ ok: false });
+    return { ok: true, user };
+  });
+}
