@@ -30,6 +30,10 @@ const EMAIL_RE = /^[^\s@]{1,64}@[^\s@]{1,253}\.[^\s@]{2,}$/;
 const hash = (v) => crypto.createHmac('sha256', PEPPER).update(v).digest('hex');
 const newToken = () => crypto.randomBytes(32).toString('base64url');
 const normEmail = (e) => String(e || '').trim().toLowerCase();
+const normName = (n) => {
+  const cleaned = String(n || '').replace(/[\u0000-\u001F\u007F]/g, '').trim().slice(0, 80);
+  return cleaned || null;
+};
 
 async function recentlySent(userId, purpose) {
   const { rows } = await q(
@@ -77,7 +81,13 @@ export async function currentUser(request) {
      FROM users u
      WHERE s.id_hash = $1 AND u.id = s.user_id AND u.status = 'active'
        AND s.expires_at > now() AND s.last_seen_at > now() - make_interval(mins => $2)
-     RETURNING u.id, u.email, u.role, u.plan`,
+     RETURNING
+       u.id,
+       u.email,
+       u.display_name,
+       COALESCE(NULLIF(btrim(u.display_name), ''), split_part(u.email, '@', 1)) AS name,
+       u.role,
+       u.plan`,
     [hash(sid), IDLE_MIN],
   );
   return rows[0] || null;
@@ -101,14 +111,32 @@ export default async function authRoutes(app) {
 
   app.post('/auth/register', limited, async (req) => {
     const email = normEmail(req.body?.email);
+    const displayName = normName(req.body?.display_name ?? req.body?.name);
     if (email.length > 254 || !EMAIL_RE.test(email)) return NEUTRAL;
 
-    const ins = await q(`INSERT INTO users (email) VALUES ($1) ON CONFLICT (email) DO NOTHING RETURNING id`, [email]);
+    const ins = await q(
+      `INSERT INTO users (email, display_name)
+       VALUES ($1, $2)
+       ON CONFLICT (email) DO NOTHING
+       RETURNING id`,
+      [email, displayName],
+    );
     const user = ins.rows[0]
       ? { id: ins.rows[0].id, status: 'pending' }
       : (await q(`SELECT id, status FROM users WHERE email = $1`, [email])).rows[0];
 
     if (!user || user.status === 'blocked') return NEUTRAL;
+
+    // Falls der Account schon existierte, aber noch keinen Namen hatte, sicher nachziehen
+    if (!ins.rows[0] && displayName) {
+      await q(
+        `UPDATE users
+         SET display_name = $2
+         WHERE id = $1 AND (display_name IS NULL OR btrim(display_name) = '')`,
+        [user.id, displayName],
+      );
+    }
+
     if (user.status === 'active') {
       await sendLogin(user.id, email, req.log);
       return NEUTRAL;
