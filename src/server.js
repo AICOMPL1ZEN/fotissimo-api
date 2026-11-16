@@ -16,15 +16,21 @@ if (process.env.TOKEN_PEPPER.length < 32) {
 
 const { migrate, pool } = await import('./db.js');
 const { default: authRoutes, cleanup } = await import('./auth.js');
+const { default: kbRoutes } = await import('./kb.js');
 
 const app = Fastify({ logger: true, trustProxy: true, bodyLimit: 16 * 1024 });
 
 await app.register(cookie);
-await app.register(cors, { origin: process.env.APP_URL.replace(/\/$/, ''), credentials: true });
+await app.register(cors, {
+  origin: process.env.APP_URL.replace(/\/$/, ''),
+  credentials: true,
+  methods: ['GET', 'HEAD', 'POST', 'PUT', 'PATCH', 'DELETE', 'OPTIONS'],
+});
 await app.register(rateLimit, { global: false });
 
 app.get('/health/live', async () => ({ ok: true }));
 await app.register(authRoutes);
+await app.register(kbRoutes);
 
 await migrate();
 await cleanup();
