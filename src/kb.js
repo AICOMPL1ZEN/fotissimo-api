@@ -106,6 +106,17 @@ async function upsertItem(userId, body) {
 
   return rows[0] ? rowToItem(rows[0]) : null;
 }
+const GPS_KEY = /gps|latitude|longitude|geo|location|standort|^lat$|^lon$|^lng$/i;
+
+function stripGps(obj) {
+  if (!obj || typeof obj !== 'object' || Array.isArray(obj)) return obj;
+  const out = {};
+  for (const [k, v] of Object.entries(obj)) {
+    if (GPS_KEY.test(k)) continue;
+    out[k] = v && typeof v === 'object' ? stripGps(v) : v;
+  }
+  return out;
+}
 
 export default async function kbRoutes(app) {
   const writeOpts = {
@@ -143,6 +154,49 @@ export default async function kbRoutes(app) {
     if (!rows[0]) return reply.code(404).send({ ok: false, error: 'Eintrag nicht gefunden' });
 
     return { ok: true, item: rowToItem(rows[0]) };
+  });
+  // Öffentlicher Freigabe-Abruf ohne Login: nur mit gültigem Token, nur freigegebene Felder
+  app.get('/public/kb/:id', { config: { rateLimit: { max: 120, timeWindow: '1 minute' } } }, async (req, reply) => {
+    const id = String(req.params?.id || '').trim().slice(0, 128);
+    const token = String(req.query?.token || '').trim();
+    const notFound = () => reply.code(404).send({ ok: false, error: 'Freigabe nicht verfügbar' });
+
+    if (!id || token.length < 16 || token.length > 200) return notFound();
+
+    const { rows } = await q(
+      `SELECT * FROM kb_items
+       WHERE id = $1
+         AND metadata->'share'->>'isPublic' = 'true'
+         AND metadata->'share'->>'token' = $2`,
+      [id, token],
+    );
+    if (!rows[0]) return notFound();
+
+    const item = rowToItem(rows[0]);
+    const share = item.metadata.share || {};
+    const hideGps = share.hideGps !== false;
+
+    const meta = { ...item.metadata };
+    delete meta.share;
+    delete meta.sharedWith;
+    delete meta.userId;
+    delete meta.storageKey;
+
+    reply.header('Cache-Control', 'no-store');
+    return {
+      ok: true,
+      item: {
+        id: item.id,
+        title: item.title,
+        mimeType: item.mimeType,
+        thumb: item.thumb,
+        createdAt: item.createdAt,
+        metadata: {
+          ...(hideGps ? stripGps(meta) : meta),
+          share: { allowDownload: share.allowDownload !== false, hideGps },
+        },
+      },
+    };
   });
 
   // Neuen Eintrag speichern oder bestehenden aktualisieren (Upsert)
