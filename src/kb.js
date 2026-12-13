@@ -1,8 +1,9 @@
 import crypto from 'node:crypto';
 import { q } from './db.js';
 import { currentUser } from './auth.js';
+import { publicUrl, deleteObjects, normalizeStorageKey } from './storage.js';
 
-// 5 MB Limit gezielt für Foto-Metadaten + komprimiertes Data-URL-Thumbnail
+// 5 MB Limit gezielt fuer Foto-Metadaten + komprimiertes Data-URL-Thumbnail
 const KB_BODY_LIMIT = 5 * 1024 * 1024;
 
 function rowToItem(row) {
@@ -28,6 +29,7 @@ function rowToItem(row) {
     mimeType: row.mime_type || meta.mimeType || null,
     size: row.size_bytes !== null && row.size_bytes !== undefined ? Number(row.size_bytes) : (meta.size ?? null),
     storageKey: row.storage_key || null,
+    url: row.storage_key ? publicUrl(row.storage_key) : null,
     thumb: row.thumb_data_url || meta.thumb || null,
     metadata: meta,
     createdAt: row.created_at,
@@ -52,12 +54,14 @@ async function upsertItem(userId, body) {
           ? rawMeta.dataUrl
           : null;
 
-  const storageKey =
+  // Frontend schickt storageKey als volle Public-URL -> auf Object-Key normalisieren
+  const storageKey = normalizeStorageKey(
     typeof body?.storageKey === 'string' && body.storageKey
-      ? body.storageKey.trim().slice(0, 512)
+      ? body.storageKey
       : typeof rawMeta.storageKey === 'string' && rawMeta.storageKey
-        ? rawMeta.storageKey.trim().slice(0, 512)
-        : null;
+        ? rawMeta.storageKey
+        : null,
+  );
 
   const mimeType =
     typeof (body?.mimeType || body?.mime_type || rawMeta.mimeType || rawMeta.type) === 'string'
@@ -67,7 +71,7 @@ async function upsertItem(userId, body) {
   const rawSize = body?.size ?? body?.size_bytes ?? rawMeta.size;
   const sizeBytes = Number.isFinite(Number(rawSize)) && Number(rawSize) >= 0 ? Math.trunc(Number(rawSize)) : null;
 
-  // Verhindere doppelte Speicherung der großen Base64-Thumb-Daten im JSONB UND in der Spalte
+  // Verhindere doppelte Speicherung der grossen Base64-Thumb-Daten im JSONB UND in der Spalte
   if (thumbDataUrl && rawMeta.thumb === thumbDataUrl) {
     delete rawMeta.thumb;
   }
@@ -124,7 +128,7 @@ export default async function kbRoutes(app) {
     config: { rateLimit: { max: 60, timeWindow: '1 minute' } },
   };
 
-  // Alle Einträge des eingeloggten Nutzers abrufen
+  // Alle Eintraege des eingeloggten Nutzers abrufen
   app.get('/kb', async (req, reply) => {
     const user = await currentUser(req);
     if (!user) return reply.code(401).send({ ok: false, error: 'Nicht angemeldet' });
@@ -155,11 +159,11 @@ export default async function kbRoutes(app) {
 
     return { ok: true, item: rowToItem(rows[0]) };
   });
-  // Öffentlicher Freigabe-Abruf ohne Login: nur mit gültigem Token, nur freigegebene Felder
+  // Oeffentlicher Freigabe-Abruf ohne Login: nur mit gueltigem Token, nur freigegebene Felder
   app.get('/public/kb/:id', { config: { rateLimit: { max: 120, timeWindow: '1 minute' } } }, async (req, reply) => {
     const id = String(req.params?.id || '').trim().slice(0, 128);
     const token = String(req.query?.token || '').trim();
-    const notFound = () => reply.code(404).send({ ok: false, error: 'Freigabe nicht verfügbar' });
+    const notFound = () => reply.code(404).send({ ok: false, error: 'Freigabe nicht verfuegbar' });
 
     if (!id || token.length < 16 || token.length > 200) return notFound();
 
@@ -205,7 +209,7 @@ export default async function kbRoutes(app) {
     if (!user) return reply.code(401).send({ ok: false, error: 'Nicht angemeldet' });
 
     const item = await upsertItem(user.id, req.body || {});
-    if (!item) return reply.code(403).send({ ok: false, error: 'Zugriff verweigert (ID gehört einem anderen Konto)' });
+    if (!item) return reply.code(403).send({ ok: false, error: 'Zugriff verweigert (ID gehoert einem anderen Konto)' });
 
     return { ok: true, item };
   });
@@ -222,7 +226,7 @@ export default async function kbRoutes(app) {
     return { ok: true, item };
   });
 
-  // Einzelnen Eintrag unwiderruflich löschen
+  // Einzelnen Eintrag unwiderruflich loeschen (inkl. R2-Objekt)
   app.delete('/kb/:id', async (req, reply) => {
     const user = await currentUser(req);
     if (!user) return reply.code(401).send({ ok: false, error: 'Nicht angemeldet' });
@@ -234,15 +238,33 @@ export default async function kbRoutes(app) {
     );
 
     if (!rows[0]) return reply.code(404).send({ ok: false, error: 'Eintrag nicht gefunden' });
+
+    // Zugehoeriges R2-Objekt mitloeschen (Best-Effort, Fehler nur ins Log)
+    if (rows[0].storage_key) {
+      await deleteObjects([rows[0].storage_key]).catch((e) =>
+        req.log.error(e, 'R2-Objekt konnte nicht geloescht werden'),
+      );
+    }
     return { ok: true, id: rows[0].id, deleted: true };
   });
 
-  // Komplette Mediathek des eingeloggten Nutzers leeren (für kb.clear)
+  // Komplette Mediathek des eingeloggten Nutzers leeren (inkl. R2-Objekte)
   app.delete('/kb', async (req, reply) => {
     const user = await currentUser(req);
     if (!user) return reply.code(401).send({ ok: false, error: 'Nicht angemeldet' });
 
+    const keys = await q(
+      `SELECT storage_key FROM kb_items WHERE user_id = $1 AND storage_key IS NOT NULL`,
+      [user.id],
+    );
     const { rowCount } = await q(`DELETE FROM kb_items WHERE user_id = $1`, [user.id]);
+
+    const objectKeys = keys.rows.map((r) => r.storage_key).filter(Boolean);
+    if (objectKeys.length) {
+      await deleteObjects(objectKeys).catch((e) =>
+        req.log.error(e, 'R2-Objekte konnten nicht geloescht werden'),
+      );
+    }
     return { ok: true, deletedCount: rowCount };
   });
 }
