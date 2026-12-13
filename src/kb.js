@@ -125,7 +125,7 @@ function stripGps(obj) {
 export default async function kbRoutes(app) {
   const writeOpts = {
     bodyLimit: KB_BODY_LIMIT,
-    config: { rateLimit: { max: 60, timeWindow: '1 minute' } },
+    config: { rateLimit: { max: 300, timeWindow: '1 minute' } },
   };
 
   // Alle Eintraege des eingeloggten Nutzers abrufen
