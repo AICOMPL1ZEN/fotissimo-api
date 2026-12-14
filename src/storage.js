@@ -17,6 +17,11 @@ export const s3 = new S3Client({
   region: 'auto',
   endpoint: S3_ENDPOINT,
   forcePathStyle: true,
+  // Verhindert, dass das SDK Checksum-Parameter (x-amz-checksum-crc32 etc.)
+  // in Presign-URLs schreibt: R2 lehnt Browser-PUTs damit mit 403 ab,
+  // weil die signierte Null-Pruefsumme nicht zum echten Dateiinhalt passt.
+  requestChecksumCalculation: 'WHEN_REQUIRED',
+  responseChecksumValidation: 'WHEN_REQUIRED',
   credentials: {
     accessKeyId: process.env.S3_ACCESS_KEY_ID,
     secretAccessKey: process.env.S3_SECRET_ACCESS_KEY,
